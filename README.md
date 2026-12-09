@@ -352,7 +352,30 @@ dependency on the app. See [tools/README.md](tools/README.md).
 
 - Docker and Docker Compose (or Python 3.12+ to run it directly)
 - An identity with **Reader** on the subscriptions you want to map
+- The [Azure CLI](#installing-the-azure-cli), if you sign in with `az login` or
+  run the `tools/` scripts
 - On **Windows for ARM**, an x64 build of Python — see below
+
+### Installing the Azure CLI
+
+On Windows, from PowerShell:
+
+```powershell
+winget install --exact --id Microsoft.AzureCLI --source winget
+```
+
+Keep `--source winget`. Without it winget also searches the Microsoft Store
+source, which can stop to ask you to accept its terms or fail outright on a
+managed machine. Open a new PowerShell window afterwards so it picks up the
+new `PATH`, then check:
+
+```powershell
+az version
+az login
+```
+
+On macOS, `brew install azure-cli`. On Linux, see Microsoft's
+[install guide](https://learn.microsoft.com/cli/azure/install-azure-cli).
 
 ### Architecture notes
 
@@ -375,7 +398,7 @@ prebuilt wheel, which is faster to set up and roughly as fast to run for a tool
 that spends its time waiting on Azure:
 
 ```powershell
-winget install Python.Python.3.13 --architecture x64
+winget install --exact --id Python.Python.3.13 --architecture x64 --source winget
 ```
 
 On python.org that's the "Windows installer (64-bit)" download — the
