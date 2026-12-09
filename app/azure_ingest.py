@@ -60,6 +60,11 @@ def _without_secrets(value: Any) -> Any:
         return [_without_secrets(v) for v in value]
     return value
 
+def _ref(value: Any) -> Optional[str]:
+    """The resource ID out of an ARM reference ({"id": ...}), as written."""
+    return value.get("id") if isinstance(value, dict) and value.get("id") else None
+
+
 ARM_SCOPE = "https://management.azure.com/.default"
 
 # One credential per process. DefaultAzureCredential caches tokens internally
@@ -147,6 +152,8 @@ class AzureResourceIngestor:
         for vnet in network_client.virtual_networks.list_all():
             rg_name = vnet.id.split("/")[4]
             vnet_key = vnet.id.lower()
+            vprops = vnet.as_dict().get("properties") or {}
+            encryption = vprops.get("encryption") or {}
             vnets_data[vnet_key] = {
                 "id": vnet.id,
                 "name": vnet.name,
@@ -154,6 +161,14 @@ class AzureResourceIngestor:
                 "location": vnet.location,
                 "address_prefixes": vnet.address_space.address_prefixes if vnet.address_space else [],
                 "tags": vnet.tags or {},
+                # Empty means Azure-provided DNS.
+                "dns_servers": list((vprops.get("dhcpOptions") or {}).get("dnsServers") or []),
+                "ddos_protection": bool(vprops.get("enableDdosProtection")),
+                "ddos_protection_plan_id": _ref(vprops.get("ddosProtectionPlan")),
+                # Off, or on with its enforcement: AllowUnencrypted / DropUnencrypted.
+                "encryption": (
+                    (encryption.get("enforcement") or "enabled") if encryption.get("enabled") else ""
+                ),
                 "subnets": [],
             }
 
@@ -175,11 +190,99 @@ class AzureResourceIngestor:
                             if subnet.route_table and subnet.route_table.id
                             else None
                         ),
+                        **self._subnet_details(subnet.as_dict().get("properties") or {}),
                     }
                     vnets_data[vnet_key]["subnets"].append(subnet_data)
 
         logger.info(f"Found {len(vnets_data)} VNets with subnets")
         return vnets_data
+
+    @staticmethod
+    def _subnet_details(props: Dict[str, Any]) -> Dict[str, Any]:
+        """What a subnet holds and allows, beyond its prefix, NSG and route table.
+
+        Everything attached to a subnet comes back on it by reference: each
+        NIC, load balancer frontend, gateway, Bastion or firewall that takes
+        an address there has an ``ipConfigurations`` entry, and services that
+        inject themselves (App Service integration, SQL Managed Instance)
+        leave a service-association or navigation link. Together those are
+        what the portal calls the VNet's connected devices.
+        """
+        links = [
+            {"type": (link.get("properties") or {}).get("linkedResourceType") or "",
+             "resource_id": (link.get("properties") or {}).get("link") or "",
+             "name": link.get("name") or ""}
+            for key in ("serviceAssociationLinks", "resourceNavigationLinks")
+            for link in props.get(key) or []
+        ]
+        return {
+            "service_endpoints": [
+                {"service": e.get("service") or "",
+                 "locations": list(e.get("locations") or []),
+                 "state": e.get("provisioningState") or ""}
+                for e in props.get("serviceEndpoints") or []
+            ],
+            "service_endpoint_policies": [
+                _ref(p) for p in props.get("serviceEndpointPolicies") or [] if _ref(p)
+            ],
+            "delegations": [
+                (d.get("properties") or {}).get("serviceName") or d.get("name") or ""
+                for d in props.get("delegations") or []
+            ],
+            "nat_gateway_id": _ref(props.get("natGateway")),
+            "private_endpoint_network_policies": props.get("privateEndpointNetworkPolicies") or "",
+            "private_link_service_network_policies": props.get("privateLinkServiceNetworkPolicies") or "",
+            "default_outbound_access": props.get("defaultOutboundAccess"),
+            "ip_configuration_ids": [
+                _ref(c) for key in ("ipConfigurations", "applicationGatewayIPConfigurations")
+                for c in props.get(key) or [] if _ref(c)
+            ],
+            "private_endpoint_ids": [
+                _ref(e) for e in props.get("privateEndpoints") or [] if _ref(e)
+            ],
+            "service_links": links,
+        }
+
+    def get_private_endpoints(self, subscription_id: str) -> List[Dict[str, Any]]:
+        """Every private endpoint, with its full ARM ``properties``.
+
+        Those name the subnet it sits in, its NIC, and the resource it
+        reaches (``privateLinkServiceConnections``, or the manual kind
+        awaiting approval), with the FQDNs that should resolve to it.
+        """
+        network_client = NetworkManagementClient(self.credential, subscription_id)
+        endpoints = []
+        for pe in network_client.private_endpoints.list_by_subscription():
+            raw = pe.as_dict()
+            endpoints.append({
+                "id": pe.id,
+                "name": pe.name,
+                "resource_group": pe.id.split("/")[4],
+                "location": pe.location,
+                "tags": raw.get("tags") or {},
+                "properties": _without_secrets(raw.get("properties") or {}),
+            })
+        logger.info(f"Found {len(endpoints)} private endpoints")
+        return endpoints
+
+    def get_bastion_hosts(self, subscription_id: str) -> List[Dict[str, Any]]:
+        """Every Azure Bastion host, with its SKU and full ARM ``properties``."""
+        network_client = NetworkManagementClient(self.credential, subscription_id)
+        hosts = []
+        for bastion in network_client.bastion_hosts.list():
+            raw = bastion.as_dict()
+            hosts.append({
+                "id": bastion.id,
+                "name": bastion.name,
+                "resource_group": bastion.id.split("/")[4],
+                "location": bastion.location,
+                "sku": (raw.get("sku") or {}).get("name") or "",
+                "zones": list(raw.get("zones") or []),
+                "tags": raw.get("tags") or {},
+                "properties": _without_secrets(raw.get("properties") or {}),
+            })
+        logger.info(f"Found {len(hosts)} Bastion hosts")
+        return hosts
 
     def get_vnet_peerings(self, subscription_id: str) -> List[Dict[str, Any]]:
         """Fetch all VNet peerings for a given subscription.

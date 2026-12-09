@@ -82,7 +82,7 @@ else; no topology data leaves the host it runs on.
 
 ## Command-line queries
 
-`app/azmap.py` answers questions about VMs, NICs, NSGs, subnets, peerings, VPN gateways and load balancers from the terminal,
+`app/azmap.py` answers questions about VMs, NICs, NSGs, VNets, subnets, peerings, VPN gateways and load balancers from the terminal,
 using the app's own credential — whatever identity the web app resolves on a
 host, the CLI resolves too. It needs nothing beyond `app/requirements.txt`.
 
@@ -96,6 +96,7 @@ python app/azmap.py vms  --sub Prod --rg '*' --port 3389 --from internet --acces
 python app/azmap.py vms  --sub '*' --rg '*'    # every VM in every subscription
 python app/azmap.py lbs  --sub '*' --rg '*'    # every load balancer, internal and external
 python app/azmap.py peerings --sub '*' --rg '*' --problems   # broken or one-way peerings
+python app/azmap.py vnets --sub '*' --rg '*' --detail       # address space, endpoints, Bastion, devices
 python app/azmap.py export --sub '*'           # everything, to one snapshot file
 python app/azmap.py gateways --file azmap-snapshot-20261119-1740.yaml --detail
 ```
@@ -132,6 +133,7 @@ the rule filters look at both.
 | `local-gateways` | `--unused`, `--detail` |
 | `connections` | `--type`, `--status`, `--gateway`, `--remote`, `--detail` |
 | `peerings` | `--vnet`, `--remote`, `--state connected\|disconnected\|initiated`, `--cross-sub`, `--problems` |
+| `vnets` | `--subnet`, `--service-endpoint`, `--no-service-endpoints`, `--private-endpoint`, `--no-private-endpoints`, `--bastion`, `--no-bastion`, `--device`, `--unused`, `--detail` |
 | `lbs` (or `load-balancers`) | `--type internal\|external\|gateway`, `--vm`, `--frontend`, `--unused`, `--port`, `--proto`, `--detail` |
 
 NSG rule filters, on any command: `--port`, `--from` (`internet`, an IP or
@@ -286,6 +288,60 @@ under its own names, and each public frontend's full public IP settings, so
 one record is enough to recreate it. Scale set instances show as
 `scaleset_instance`; a pool of bare IP addresses lists the addresses.
 
+### VNets: address space, endpoints, Bastion and devices
+
+```bash
+python app/azmap.py vnets --sub '*' --rg '*'                       # one line each
+python app/azmap.py vnets --sub Prod --rg '*' --detail             # everything, per VNet
+python app/azmap.py vnets --sub '*' --rg '*' --no-bastion          # VNets without a Bastion
+python app/azmap.py vnets --sub '*' --rg '*' --service-endpoint 'Microsoft.Storage*'
+python app/azmap.py vnets --sub '*' --rg '*' --private-endpoint 'sa-prod*'   # endpoint or its target
+python app/azmap.py vnets --sub '*' --rg '*' --device 10.20.1.4    # whose address is this?
+python app/azmap.py vnets --sub '*' --rg '*' -o csv --detail --out address-plan.csv
+```
+
+The table gives each VNet's address space and how much of it subnets take
+(USED, IPv4), its subnet count, the services it has endpoints for, its
+private endpoints, its Bastion host and SKU, how many devices are connected,
+and its DNS servers (`Azure` for Azure-provided).
+
+`--detail` adds, per VNet:
+
+- **Settings:** DNS servers, DDoS protection and plan, VNet encryption.
+- **Address space:** each prefix, its size, the subnets in it, the share
+  used, and the **free ranges** left, as the largest CIDR blocks that fit the
+  gaps: what a new subnet could take.
+- **Subnets:** prefix, NSG, route table, NAT gateway, delegation, service
+  endpoints, private endpoint network policies, private endpoint and device
+  counts, and **FREE IPS**: the subnet's size less Azure's five reserved
+  addresses and one per connected device. A delegated subnet reads
+  `delegated`, since the service it's delegated to takes addresses Azure
+  doesn't list.
+- **Service endpoints:** one row per subnet and service, with its locations,
+  state and any service endpoint policy.
+- **Private endpoints:** subnet, private IP, the resource it reaches and its
+  type, the sub-resource (`blob`, `sqlServer`, ...), the connection status
+  (`(manual)` when it was requested for approval), and the FQDNs that should
+  resolve to it. One the subnet lists but this identity can't read shows as
+  `(not readable)`.
+- **Bastion:** SKU, scale units, subnet (none for the Developer SKU), public
+  IP, the features turned on (copy/paste, file copy, IP connect, shareable
+  link, native client, Kerberos, session recording, private only), and the
+  allowed source IPs.
+- **Connected devices:** what the portal lists on the VNet's Connected
+  devices blade: everything holding an address in one of its subnets (VM
+  NICs with their VM, private endpoints with their target, load balancer
+  frontends, gateways, Bastion, firewalls, scale set instances) and services
+  injected into a subnet, such as App Service VNet integration. An address
+  shows where the scan has it: NICs, private endpoints and load balancer
+  frontends.
+
+The `--no-...` filters keep the VNets that lack the thing, as `--no-nsg` and
+`--no-udr` do for subnets: `--no-bastion` lists the VNets you'd reach without
+Bastion. `--unused` keeps VNets with nothing connected. With `-o csv`,
+`--detail` writes one row per subnet, an address plan you can open in Excel;
+`-o json` and `-o yaml` carry all of it, every free range included.
+
 ### Snapshots: export once, read back offline
 
 ```bash
@@ -298,7 +354,7 @@ python app/azmap.py connections --file prod.yaml -o csv --out tunnels.csv
 
 `export` saves everything azmap reads — VMs, NICs, public IPs, VNets and
 subnets, NSGs with their rules, route tables, gateways, local gateways,
-connections, load balancers and peerings — for each subscription into one YAML file, with when it was
+connections, load balancers, peerings, private endpoints and Bastion hosts — for each subscription into one YAML file, with when it was
 taken and by which version. `--file` on any command reads that file instead
 of Azure: the same tables, filters, `--detail` and output formats, with no
 credential needed, so it works when Azure doesn't. It covers every
@@ -312,8 +368,8 @@ Keep these as the record to rebuild from. Things to know:
   with `--file`; `--rules` shows the rules as written, which is what you'd
   rebuild anyway.
 - **Re-export after upgrading.** A snapshot holds what its version of azmap
-  recorded; one taken before load balancers (v1.13.0) or peerings (v1.14.0)
-  were added says so rather than showing none.
+  recorded; one taken before load balancers (v1.13.0), peerings (v1.14.0)
+  or VNet details (v1.15.0) were added says so rather than showing none.
 - **Diffable.** Gateway and load balancer settings are written in sorted order, so two
   snapshots of an unchanged environment diff clean.
 - **Only export files read back.** A file from `-o yaml` is a report shaped

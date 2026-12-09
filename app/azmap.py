@@ -7,6 +7,7 @@
     python app/azmap.py gateways | local-gateways | connections [--detail]
     python app/azmap.py lbs [--type internal|external] [--detail]
     python app/azmap.py peerings [--cross-sub] [--problems]
+    python app/azmap.py vnets [--detail] [--no-bastion] [--no-private-endpoints]
     python app/azmap.py export [--sub '*']      then any command with --file
 
 Authentication is the app's own: DefaultAzureCredential, through azure_ingest,
@@ -94,6 +95,8 @@ def scan(ingestor: AzureResourceIngestor, subscription: Dict[str, Any], kind: st
         return scan_lbs(ingestor, subscription)
     if kind == "peerings":
         return scan_peerings(ingestor, subscription)
+    if kind == "vnets":
+        return scan_vnets(ingestor, subscription)
     subscription_id = subscription["id"]
     public_ips = ingestor.get_public_ips(subscription_id)
     compute = ingestor.get_nics_and_vms(subscription_id, public_ips)
@@ -1056,6 +1059,445 @@ def peer_json(p: Dict[str, Any]) -> Dict[str, Any]:
     return {k: p.get(k) for k in keys}
 
 
+# ------------------------------------------------------------------ vnets ---
+
+# Azure keeps five addresses of every IPv4 subnet: network, gateway, two for
+# DNS, broadcast.
+AZURE_RESERVED = 5
+
+# What a connected device is, by the resource type in its ip-config's ID.
+DEVICE_TYPES = {
+    "networkinterfaces": "NIC",
+    "loadbalancers": "load balancer",
+    "virtualnetworkgateways": "VNet gateway",
+    "bastionhosts": "Bastion",
+    "azurefirewalls": "firewall",
+    "applicationgateways": "application gateway",
+    "privatelinkservices": "private link service",
+    "virtualhubs": "virtual hub",
+    "networkvirtualappliances": "NVA",
+    "dnsresolvers": "DNS resolver",
+    "virtualmachinescalesets": "scale set VM",
+}
+
+BASTION_FEATURES = [
+    ("enableFileCopy", "file copy"), ("enableIpConnect", "IP connect"),
+    ("enableShareableLink", "shareable link"), ("enableTunneling", "native client"),
+    ("enableKerberos", "Kerberos"), ("enableSessionRecording", "session recording"),
+    ("enablePrivateOnlyBastion", "private only"),
+]
+
+
+def address_usage(space: str, prefixes: List[str]) -> Dict[str, Any]:
+    """How much of one address-space prefix its subnets take, and what's left.
+
+    The free ranges are the space minus every subnet inside it, as the
+    largest CIDR blocks that cover the gap: what a new subnet could use.
+    """
+    try:
+        net = ipaddress.ip_network(space, strict=False)
+    except ValueError:
+        return {"prefix": space, "version": 0, "addresses": 0, "subnets": [],
+                "used": 0, "used_percent": None, "free": []}
+    inside = []
+    for prefix in prefixes:
+        try:
+            sub = ipaddress.ip_network(prefix, strict=False)
+        except ValueError:
+            continue
+        if sub.version == net.version and sub.subnet_of(net):
+            inside.append(sub)
+    taken = list(ipaddress.collapse_addresses(inside))
+    free = [net]
+    for block in taken:
+        rest = []
+        for f in free:
+            if block.subnet_of(f):
+                rest.extend(f.address_exclude(block))
+            elif not f.subnet_of(block):
+                rest.append(f)
+        free = rest
+    used = sum(b.num_addresses for b in taken)
+    return {
+        "prefix": str(net),
+        "version": net.version,
+        "addresses": net.num_addresses,
+        "subnets": [str(s) for s in inside],
+        "used": used,
+        "used_percent": round(100 * used / net.num_addresses, 1),
+        "free": [str(f) for f in sorted(ipaddress.collapse_addresses(free))],
+    }
+
+
+def count_text(n: int) -> str:
+    """An address count that still reads when it's an IPv6 one."""
+    return f"2^{n.bit_length() - 1}" if n > 2 ** 32 else str(n)
+
+
+def percent_text(value: Optional[float], used: int = 0) -> str:
+    if value is None:
+        return ""
+    # A /64 in a /48 is real use that rounds to nothing.
+    return "<0.1%" if used and value < 0.1 else f"{value:g}%"
+
+
+def device_of(config_id: str, nics: Dict[str, Dict[str, Any]],
+              frontends: Dict[str, str], pe_by_nic: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Name what an ip-config ID belongs to, and its address where the scan has it."""
+    parts = config_id.split("/")
+    lowered = [p.lower() for p in parts]
+    kind = lowered[7] if len(lowered) > 7 else ""
+    name = parts[8] if len(parts) > 8 else last(config_id)
+    device = {"name": name, "type": DEVICE_TYPES.get(kind, kind), "ip": "",
+              "attached_to": "", "resource_group": parts[4] if len(parts) > 4 else ""}
+    if kind == "virtualmachinescalesets":
+        # .../virtualMachineScaleSets/SS/virtualMachines/N/networkInterfaces/NIC/...
+        device["name"] = f"{parts[8]}_{parts[10]}" if len(parts) > 10 else name
+        device["attached_to"] = parts[8] if len(parts) > 8 else ""
+    elif kind == "networkinterfaces":
+        nic_id = "/".join(parts[:9]).lower()
+        record = nics.get(config_id.lower()) or nics.get(nic_id) or {}
+        device["ip"] = record.get("private_ip") or ""
+        pe = pe_by_nic.get(nic_id)
+        if pe:
+            device["type"] = "private endpoint"
+            device["name"] = pe["name"]
+            device["attached_to"] = pe["target"]
+        else:
+            device["attached_to"] = record.get("vm_name") or "(no VM)"
+            device["nic"] = name
+    elif kind == "loadbalancers":
+        device["ip"] = frontends.get(config_id.lower(), "")
+        device["attached_to"] = last(config_id)
+    return device
+
+
+def endpoint_record(pe: Dict[str, Any], nics: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """A private endpoint, with what it reaches and the address it holds."""
+    props = pe.get("properties") or {}
+    connections = []
+    for key, manual in (("privateLinkServiceConnections", False),
+                        ("manualPrivateLinkServiceConnections", True)):
+        for conn in props.get(key) or []:
+            cp = conn.get("properties") or {}
+            target = cp.get("privateLinkServiceId") or ""
+            parts = target.split("/")
+            state = cp.get("privateLinkServiceConnectionState") or {}
+            connections.append({
+                "name": conn.get("name") or "",
+                "target": last(target),
+                "target_id": target,
+                "target_type": "/".join(parts[6:8]) if len(parts) > 7 else "",
+                "sub_resources": list(cp.get("groupIds") or []),
+                "status": state.get("status") or "",
+                "description": state.get("description") or "",
+                "manual": manual,
+            })
+    nic_ids = [raw_ref(n) for n in props.get("networkInterfaces") or [] if raw_ref(n)]
+    ips = [nics[i.lower()]["private_ip"] for i in nic_ids
+           if i.lower() in nics and nics[i.lower()].get("private_ip")]
+    dns = [{"fqdn": d.get("fqdn") or "", "ips": list(d.get("ipAddresses") or [])}
+           for d in props.get("customDnsConfigs") or []]
+    for d in dns:
+        ips += [ip for ip in d["ips"] if ip not in ips]
+    subnet_id = raw_ref(props.get("subnet")) or ""
+    return {
+        "name": pe["name"],
+        "id": pe["id"],
+        "resource_group": pe["resource_group"],
+        "location": pe.get("location") or "",
+        "subnet_id": subnet_id,
+        "subnet": last(subnet_id),
+        "ips": ips,
+        "nic_ids": nic_ids,
+        "connections": connections,
+        "target": ", ".join(c["target"] for c in connections),
+        "dns": dns,
+    }
+
+
+def bastion_record(host: Dict[str, Any], public_ips: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    props = host.get("properties") or {}
+    configs = props.get("ipConfigurations") or []
+    subnet_id, pips = "", []
+    for config in configs:
+        cp = config.get("properties") or {}
+        subnet_id = subnet_id or raw_ref(cp.get("subnet")) or ""
+        pip_id = ref_id(cp.get("publicIPAddress"))
+        if pip_id:
+            entry = public_ips.get(pip_id) or {}
+            pips.append({"name": entry.get("name") or last(pip_id),
+                         "address": entry.get("ip_address") or ("(unassigned)" if entry else "(unknown)")})
+    # The Developer SKU has no subnet of its own; it names the VNet instead.
+    vnet_id = raw_ref(props.get("virtualNetwork")) or ""
+    if not vnet_id and subnet_id:
+        vnet_id = re.split(r"/subnets/", subnet_id, flags=re.I)[0]
+    features = [label for key, label in BASTION_FEATURES if props.get(key)]
+    if not props.get("disableCopyPaste"):
+        features.insert(0, "copy/paste")
+    return {
+        "name": host["name"],
+        "id": host["id"],
+        "resource_group": host["resource_group"],
+        "location": host.get("location") or "",
+        "sku": host.get("sku") or "",
+        "scale_units": props.get("scaleUnits"),
+        "zones": host.get("zones") or [],
+        "vnet_id": vnet_id,
+        "subnet": last(subnet_id),
+        "public_ips": pips,
+        "dns_name": props.get("dnsName") or "",
+        "features": features,
+        "ip_rules": [r.get("addressPrefix") for r in
+                     (props.get("networkAcls") or {}).get("ipRules") or [] if r.get("addressPrefix")],
+        "properties": props,
+    }
+
+
+def scan_vnets(ingestor: AzureResourceIngestor, subscription: Dict[str, Any]) -> Dict[str, Any]:
+    """VNets with their address space, subnets, endpoints, Bastion and devices.
+
+    A private endpoint and a Bastion host always sit in their VNet's own
+    subscription, so one subscription's listings are enough to place both.
+    """
+    subscription_id = subscription["id"]
+    public_ips = ingestor.get_public_ips(subscription_id)
+    compute = ingestor.get_nics_and_vms(subscription_id, public_ips)
+    vnets = ingestor.get_vnets_and_subnets(subscription_id)
+    balancers = ingestor.get_load_balancers(subscription_id, public_ips)
+    endpoints_raw = ingestor.get_private_endpoints(subscription_id)
+    bastions_raw = ingestor.get_bastion_hosts(subscription_id)
+
+    if vnets and isinstance(ingestor, SnapshotIngestor) and not any(
+            "service_endpoints" in s for v in vnets.values() for s in v["subnets"]):
+        note("This snapshot predates azmap recording subnet details (service endpoints, "
+             "devices); export a new one to see them.")
+
+    nics: Dict[str, Dict[str, Any]] = {}
+    for record in compute["nics"]:
+        nics.setdefault(record["id"].lower(), record)
+        if record.get("ip_configuration"):
+            nics[f"{record['id']}/ipConfigurations/{record['ip_configuration']}".lower()] = record
+    frontends = {
+        f"{lb['id']}/frontendIPConfigurations/{fe['name']}".lower(): fe.get("private_ip") or ""
+        for lb in balancers for fe in lb.get("frontends") or []
+    }
+    endpoints = [endpoint_record(pe, nics) for pe in endpoints_raw]
+    pe_by_nic = {n.lower(): pe for pe in endpoints for n in pe["nic_ids"]}
+    pe_by_subnet: Dict[str, List[Dict[str, Any]]] = {}
+    for pe in endpoints:
+        pe_by_subnet.setdefault(pe["subnet_id"].lower(), []).append(pe)
+    bastions = [bastion_record(b, public_ips) for b in bastions_raw]
+
+    out = []
+    for vnet in vnets.values():
+        subnets, devices, vnet_pes = [], [], []
+        for subnet in vnet["subnets"]:
+            sid = subnet["id"].lower()
+            here = [device_of(c, nics, frontends, pe_by_nic)
+                    for c in subnet.get("ip_configuration_ids") or []]
+            for link in subnet.get("service_links") or []:
+                here.append({"name": last(link["resource_id"]) or link["name"],
+                             "type": link["type"], "ip": "", "attached_to": "(injected service)",
+                             "resource_group": ""})
+            for d in here:
+                d["subnet"] = subnet["name"]
+            devices += here
+            # A private endpoint the subnet lists but the listing didn't
+            # return (no read access to it) still counts, by name.
+            pes = list(pe_by_subnet.get(sid, []))
+            known = {pe["id"].lower() for pe in pes}
+            for pe_id in subnet.get("private_endpoint_ids") or []:
+                if pe_id.lower() not in known:
+                    pes.append({"name": last(pe_id), "id": pe_id, "resource_group": pe_id.split("/")[4],
+                                "subnet": subnet["name"], "subnet_id": subnet["id"], "ips": [],
+                                "connections": [], "target": "(not readable)", "dns": [],
+                                "nic_ids": [], "location": ""})
+            vnet_pes += pes
+            free_ips = None
+            v4 = [p for p in subnet["address_prefixes"] if ":" not in p]
+            if v4 and not subnet.get("delegations") and not subnet.get("service_links"):
+                try:
+                    size = sum(ipaddress.ip_network(p, strict=False).num_addresses for p in v4)
+                    taken = sum(1 for d in here if ":" not in (d["ip"] or ""))
+                    free_ips = max(size - AZURE_RESERVED * len(v4) - taken, 0)
+                except ValueError:
+                    pass
+            subnets.append({
+                "name": subnet["name"],
+                "id": subnet["id"],
+                "address_prefixes": subnet["address_prefixes"],
+                "nsg": subnet.get("nsg_name") or "",
+                "route_table": last(subnet.get("route_table_id")),
+                "nat_gateway": last(subnet.get("nat_gateway_id")),
+                "delegations": subnet.get("delegations") or [],
+                "service_endpoints": subnet.get("service_endpoints") or [],
+                "service_endpoint_policies": [last(p) for p in subnet.get("service_endpoint_policies") or []],
+                "private_endpoint_network_policies": subnet.get("private_endpoint_network_policies") or "",
+                "default_outbound_access": subnet.get("default_outbound_access"),
+                "private_endpoints": len(pes),
+                "devices": len(here),
+                "free_ips": free_ips,
+            })
+        all_prefixes = [p for s in vnet["subnets"] for p in s["address_prefixes"]]
+        spaces = [address_usage(p, all_prefixes) for p in vnet["address_prefixes"]]
+        v4 = [s for s in spaces if s["version"] == 4]
+        total = sum(s["addresses"] for s in v4)
+        vnet_bastions = [b for b in bastions if b["vnet_id"].lower() == vnet["id"].lower()]
+        out.append({
+            "id": vnet["id"],
+            "name": vnet["name"],
+            "resource_group": vnet["resource_group"],
+            "location": vnet["location"],
+            "address_space": vnet["address_prefixes"],
+            "address_usage": spaces,
+            "used_percent": round(100 * sum(s["used"] for s in v4) / total, 1) if total else None,
+            "dns_servers": vnet.get("dns_servers") or [],
+            "ddos_protection": bool(vnet.get("ddos_protection")),
+            "ddos_protection_plan": last(vnet.get("ddos_protection_plan_id")),
+            "encryption": vnet.get("encryption") or "",
+            "subnets": subnets,
+            "service_endpoints": sorted({e["service"] for s in subnets for e in s["service_endpoints"]},
+                                        key=str.lower),
+            "private_endpoints": sorted(vnet_pes, key=lambda p: p["name"].lower()),
+            "bastions": vnet_bastions,
+            "devices": devices,
+            "tags": vnet.get("tags") or {},
+            "subscription": subscription["name"],
+            "subscription_id": subscription_id,
+        })
+    subnet_names = {
+        s["id"].lower(): f"{v['name']}/{s['name']}" for v in vnets.values() for s in v["subnets"]
+    }
+    return {"vnets": out, "subnet_names": subnet_names}
+
+
+VNET_HEADERS = ["VNET", "RESOURCE GROUP", "LOCATION", "ADDRESS SPACE", "USED", "SUBNETS",
+                "SERVICE ENDPOINTS", "PRIVATE ENDPOINTS", "BASTION", "DEVICES", "DNS"]
+
+
+def bastion_text(vnet: Dict[str, Any]) -> str:
+    return ", ".join(f"{b['name']} ({b['sku']})" if b["sku"] else b["name"]
+                     for b in vnet["bastions"]) or "none"
+
+
+def vnet_row(v: Dict[str, Any], cap: Optional[int] = None) -> List[str]:
+    return [
+        v["name"], v["resource_group"], v["location"], join_list(v["address_space"], cap),
+        percent_text(v["used_percent"]), str(len(v["subnets"])),
+        join_list(v["service_endpoints"], cap) or "none",
+        str(len(v["private_endpoints"])), bastion_text(v), str(len(v["devices"])),
+        join_list(v["dns_servers"], cap) or "Azure",
+    ]
+
+
+def vnet_keep(v: Dict[str, Any], args) -> bool:
+    if args.subnet and not any(matches_any(s["name"], args.subnet) for s in v["subnets"]):
+        return False
+    if args.service_endpoint and not any(matches_any(e, args.service_endpoint)
+                                         for e in v["service_endpoints"]):
+        return False
+    if args.no_service_endpoints and v["service_endpoints"]:
+        return False
+    if args.private_endpoint and not any(
+        matches_any(pe["name"], args.private_endpoint)
+        or any(matches_any(c["target"], args.private_endpoint) for c in pe["connections"])
+        for pe in v["private_endpoints"]
+    ):
+        return False
+    if args.no_private_endpoints and v["private_endpoints"]:
+        return False
+    if args.bastion and not v["bastions"]:
+        return False
+    if args.no_bastion and v["bastions"]:
+        return False
+    if args.device and not any(
+        matches_any(d["name"], args.device) or matches_any(d["attached_to"], args.device)
+        or matches_any(d["ip"], args.device)
+        for d in v["devices"]
+    ):
+        return False
+    if args.unused and v["devices"]:
+        return False
+    return True
+
+
+def subnet_detail_row(s: Dict[str, Any], cap: Optional[int] = None) -> List[str]:
+    free = "delegated" if s["delegations"] else ("" if s["free_ips"] is None else str(s["free_ips"]))
+    return [
+        s["name"], " ".join(s["address_prefixes"]), s["nsg"] or "none", s["route_table"] or "none",
+        s["nat_gateway"] or "none", join_list(s["delegations"], cap) or "none",
+        join_list([e["service"] for e in s["service_endpoints"]], cap) or "none",
+        s["private_endpoint_network_policies"], str(s["private_endpoints"]), str(s["devices"]), free,
+    ]
+
+
+SUBNET_DETAIL_HEADERS = ["SUBNET", "PREFIX", "NSG", "ROUTE TABLE", "NAT GATEWAY", "DELEGATION",
+                         "SERVICE ENDPOINTS", "PE POLICIES", "PRIVATE ENDPOINTS", "DEVICES", "FREE IPS"]
+
+
+def render_vnet_table(objects: List[Dict[str, Any]], args) -> None:
+    cap = None if args.full else CELL_WIDTH
+    print_table(sub_head(args) + VNET_HEADERS, [sub_cols(o, args) + vnet_row(o, cap) for o in objects])
+    if not args.detail:
+        return
+    for v in objects:
+        print()
+        print(f"{v['name']}  ({where(v, args)}, {v['location']})")
+        settings = [
+            f"DNS {', '.join(v['dns_servers']) or 'Azure-provided'}",
+            f"DDoS {'on' + (' (' + v['ddos_protection_plan'] + ')' if v['ddos_protection_plan'] else '') if v['ddos_protection'] else 'off'}",
+            f"encryption {v['encryption'] or 'off'}",
+        ]
+        print("  " + "; ".join(settings))
+        sections = [
+            ("Address space", ["PREFIX", "ADDRESSES", "SUBNETS", "USED", "FREE RANGES"],
+             [[a["prefix"], count_text(a["addresses"]), str(len(a["subnets"])),
+               percent_text(a["used_percent"], a["used"]), join_list(a["free"], cap) or "none"]
+              for a in v["address_usage"]]),
+            ("Subnets", SUBNET_DETAIL_HEADERS,
+             [subnet_detail_row(s, cap) for s in v["subnets"]]),
+            ("Service endpoints", ["SUBNET", "SERVICE", "LOCATIONS", "STATE", "POLICIES"],
+             [[s["name"], e["service"], join_list(e["locations"], cap), e["state"],
+               join_list(s["service_endpoint_policies"], cap) or "none"]
+              for s in v["subnets"] for e in s["service_endpoints"]]),
+            ("Private endpoints", ["ENDPOINT", "RESOURCE GROUP", "SUBNET", "IP", "TARGET", "TYPE",
+                                   "SUB-RESOURCE", "STATUS", "FQDN"],
+             [[pe["name"], pe["resource_group"], pe["subnet"], join_list(pe["ips"], cap),
+               c["target"], c["target_type"], ",".join(c["sub_resources"]),
+               c["status"] + (" (manual)" if c["manual"] else ""),
+               join_list([d["fqdn"] for d in pe["dns"] if d["fqdn"]], cap)]
+              for pe in v["private_endpoints"]
+              for c in (pe["connections"] or [{"target": pe["target"], "target_type": "",
+                                               "sub_resources": [], "status": "", "manual": False}])]),
+            ("Bastion", ["BASTION", "RESOURCE GROUP", "SKU", "SCALE UNITS", "SUBNET", "PUBLIC IP",
+                         "FEATURES", "ALLOWED IPS"],
+             [[b["name"], b["resource_group"], b["sku"], port_text(b["scale_units"]),
+               b["subnet"] or "(none, Developer)",
+               join_list([f"{p['address']} ({p['name']})" for p in b["public_ips"]], cap) or "none",
+               join_list(b["features"], cap) or "none", join_list(b["ip_rules"], cap) or "any"]
+              for b in v["bastions"]]),
+            ("Connected devices", ["DEVICE", "TYPE", "IP", "SUBNET", "ATTACHED TO"],
+             [[d["name"], d["type"], d["ip"], d["subnet"], d["attached_to"]] for d in v["devices"]]),
+        ]
+        for title, headers, rows in sections:
+            if rows:
+                print(f"  {title}:")
+                print_table(headers, rows, "    ")
+
+
+def vnet_json(v: Dict[str, Any]) -> Dict[str, Any]:
+    keys = ["name", "id", "resource_group", "location", "address_space", "address_usage",
+            "used_percent", "dns_servers", "ddos_protection", "ddos_protection_plan", "encryption",
+            "subnets", "service_endpoints", "private_endpoints", "bastions", "devices", "tags"]
+    out = {k: v[k] for k in keys}
+    out["bastions"] = [{k: val for k, val in b.items() if k != "vnet_id"} for b in v["bastions"]]
+    return out
+
+
+VNET_SUBNET_CSV = ["VNET", "RESOURCE GROUP", "LOCATION", "ADDRESS SPACE"] + SUBNET_DETAIL_HEADERS
+
+
 def sub_head(args) -> List[str]:
     """A leading SUBSCRIPTION column, when the run spans more than one."""
     return ["SUBSCRIPTION"] if args.multi_sub else []
@@ -1215,6 +1657,8 @@ def keep(obj: Dict[str, Any], args, kind: str, rules_as_written: bool = True) ->
         return lb_keep(obj, args)
     if kind == "peerings":
         return peer_keep(obj, args)
+    if kind == "vnets":
+        return vnet_keep(obj, args)
 
     if kind == "subnets":
         nsg_names = [layer["nsg"]["name"] for layer in obj["layers"]]
@@ -1598,6 +2042,9 @@ def render_table(objects: List[Dict[str, Any]], args, kind: str) -> None:
     if kind == "lbs":
         render_lb_table(objects, args)
         return
+    if kind == "vnets":
+        render_vnet_table(objects, args)
+        return
     if kind == "peerings":
         cap = None if args.full else CELL_WIDTH
         print_table(sub_head(args) + PEER_HEADERS,
@@ -1770,6 +2217,8 @@ def structured(objects: List[Dict[str, Any]], args, kind: str) -> List[Dict[str,
         data = [lb_json(n) for n in objects]
     elif kind == "peerings":
         data = [peer_json(n) for n in objects]
+    elif kind == "vnets":
+        data = [vnet_json(n) for n in objects]
     elif kind == "nics":
         data = [nic_json(n, args) for n in objects]
     else:
@@ -2034,6 +2483,20 @@ def render_csv(objects: List[Dict[str, Any]], args, kind: str) -> None:
         for obj in objects:
             row(obj, vpn_row(obj, kind))
         return
+    if kind == "vnets":
+        # --detail: a row per subnet, the address plan as a sheet.
+        if args.detail:
+            head(VNET_SUBNET_CSV)
+            for v in objects:
+                for s in v["subnets"] or [None]:
+                    cells = subnet_detail_row(s) if s else [""] * len(SUBNET_DETAIL_HEADERS)
+                    row(v, [v["name"], v["resource_group"], v["location"],
+                            " ".join(v["address_space"])] + cells)
+        else:
+            head(VNET_HEADERS)
+            for v in objects:
+                row(v, vnet_row(v))
+        return
     if kind == "peerings":
         head(PEER_HEADERS)
         for p in objects:
@@ -2119,6 +2582,8 @@ def snapshot_subscription(ingestor: AzureResourceIngestor, sub: Dict[str, Any]) 
         "vpn": ingestor.get_vpn_inventory(sub_id),
         "load_balancers": ingestor.get_load_balancers(sub_id, public_ips),
         "peerings": ingestor.get_vnet_peerings(sub_id),
+        "private_endpoints": ingestor.get_private_endpoints(sub_id),
+        "bastions": ingestor.get_bastion_hosts(sub_id),
     }
 
 
@@ -2182,6 +2647,12 @@ class SnapshotIngestor:
     def get_vnet_peerings(self, sub_id):
         return self._part(sub_id, "peerings", [])
 
+    def get_private_endpoints(self, sub_id):
+        return self._part(sub_id, "private_endpoints", [])
+
+    def get_bastion_hosts(self, sub_id):
+        return self._part(sub_id, "bastions", [])
+
 
 def run_export(args) -> int:
     path = args.out or datetime.now().strftime("azmap-snapshot-%Y%m%d-%H%M.yaml")
@@ -2217,6 +2688,7 @@ def run_export(args) -> int:
         "# Read it back with any command plus --file, e.g.:",
         f"#   azmap gateways --file {os.path.basename(path)} --detail",
         f"#   azmap subnets  --file {os.path.basename(path)} --routes",
+        f"#   azmap vnets    --file {os.path.basename(path)} --detail",
         "# Pre-shared keys and RADIUS secrets are not included.",
     ]
     try:
@@ -2234,6 +2706,9 @@ def run_export(args) -> int:
         "connections": sum(len(r["vpn"]["connections"]) for r in recorded),
         "load balancers": sum(len(r["load_balancers"]) for r in recorded),
         "peerings": sum(len(r["peerings"]) for r in recorded),
+        "VNets": sum(len(r["vnets"]) for r in recorded),
+        "private endpoints": sum(len(r["private_endpoints"]) for r in recorded),
+        "Bastions": sum(len(r["bastions"]) for r in recorded),
     }
     note(f"Wrote {path}: " + ", ".join(f"{n} {k}" for k, n in counts.items()))
     return 0
@@ -2243,7 +2718,8 @@ def run_export(args) -> int:
 
 NOUNS = {"vms": "VMs", "nics": "NICs", "nsgs": "NSGs", "subnets": "subnets",
          "gateways": "gateways", "local-gateways": "local gateways",
-         "connections": "connections", "lbs": "load balancers", "peerings": "peerings"}
+         "connections": "connections", "lbs": "load balancers", "peerings": "peerings",
+         "vnets": "VNets"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2296,7 +2772,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="azmap",
-        description="Query VMs, NICs, NSGs, subnets, peerings, VPN gateways and load balancers "
+        description="Query VMs, NICs, NSGs, VNets, subnets, peerings, VPN gateways and load balancers "
                     "with the web app's Azure identity.",
         epilog="Example: azmap vms --port 3389 --from internet --access allow",
     )
@@ -2389,6 +2865,27 @@ def build_parser() -> argparse.ArgumentParser:
     peerings.add_argument("--problems", action="store_true",
                           help="not Connected, out of sync, or the other side is missing")
 
+    vnets = commands.add_parser(
+        "vnets", parents=[common],
+        help="VNets: address space and what's free, subnets, service and private endpoints, "
+             "Bastion, connected devices",
+    )
+    vnets.add_argument("--subnet", action="append", metavar="GLOB", help="has a subnet by this name")
+    vnets.add_argument("--service-endpoint", action="append", metavar="GLOB",
+                       help="a subnet has a service endpoint for this service, e.g. 'Microsoft.Storage*'")
+    vnets.add_argument("--no-service-endpoints", action="store_true", help="no service endpoints")
+    vnets.add_argument("--private-endpoint", action="append", metavar="GLOB",
+                       help="private endpoint name, or the resource it reaches")
+    vnets.add_argument("--no-private-endpoints", action="store_true", help="no private endpoints")
+    vnets.add_argument("--bastion", action="store_true", help="has a Bastion host")
+    vnets.add_argument("--no-bastion", action="store_true", help="no Bastion host")
+    vnets.add_argument("--device", action="append", metavar="GLOB",
+                       help="connected device: its name, the VM or resource it belongs to, or its IP")
+    vnets.add_argument("--unused", action="store_true", help="nothing connected")
+    vnets.add_argument("--detail", action="store_true",
+                       help="address space, subnets, endpoints, Bastion and devices of each, "
+                            "below the table; with -o csv, a row per subnet")
+
     export = commands.add_parser(
         "export", help="save everything to one YAML snapshot, readable later with --file",
     )
@@ -2415,8 +2912,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.file and getattr(args, "effective", False):
         parser.error("--effective asks Azure for live rules; a snapshot holds the "
                      "rules as written, which --rules shows")
-    if kind == "peerings" and rule_filter_active(args):
-        parser.error("--port, --from, --access and --proto filter NSG rules; peerings don't have any")
+    if kind in ("peerings", "vnets") and rule_filter_active(args):
+        parser.error(f"--port, --from, --access and --proto filter NSG rules; {kind} don't have any "
+                     f"(azmap subnets --rules lists each subnet's NSG rules)")
     if kind == "lbs" and (args.source or args.access or args.direction or args.defaults):
         parser.error("load balancers take --port and --proto (what a rule listens on); "
                      "--from, --access, --direction and --defaults are for NSG rules")
